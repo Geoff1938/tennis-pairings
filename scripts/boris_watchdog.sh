@@ -34,6 +34,11 @@
 #   BOT_HEARTBEAT        default $HOME/projects/tennis-pairings/.bot_heartbeat
 #   BOT_STALE_SECS       default 1200 (20 min — well over the longest
 #                        command, e.g. a generate or a CourtReserve run)
+#   FORWARDER_HEARTBEAT  default $HOME/projects/whatsapp-forwarding/.heartbeat
+#   FORWARDER_STALE_SECS default 600 (polls every 2s; a slow media send
+#                        can hold one loop for a couple of minutes)
+#
+# Also watches sibs-forwarder (whatsapp-forwarding repo), if installed.
 
 set -u
 
@@ -45,6 +50,8 @@ LOCKED_OUT_SENTINEL=${LOCKED_OUT_SENTINEL:-/run/user/$UID/boris-bridge-locked-ou
 LOCKED_OUT_LOOKBACK=${LOCKED_OUT_LOOKBACK:-10 min ago}
 BOT_HEARTBEAT=${BOT_HEARTBEAT:-$HOME/projects/tennis-pairings/.bot_heartbeat}
 BOT_STALE_SECS=${BOT_STALE_SECS:-1200}
+FORWARDER_HEARTBEAT=${FORWARDER_HEARTBEAT:-$HOME/projects/whatsapp-forwarding/.heartbeat}
+FORWARDER_STALE_SECS=${FORWARDER_STALE_SECS:-600}
 
 log() { echo "$(date -Iseconds) [watchdog] $*"; }
 
@@ -152,6 +159,29 @@ elif [ -f "$BOT_HEARTBEAT" ]; then
     if [ "$hb_age" -ge "$BOT_STALE_SECS" ] && [ "$bot_up_secs" -ge "$BOT_STALE_SECS" ]; then
         log "bot heartbeat stale (${hb_age}s); main loop hung — restarting" >&2
         systemctl --user restart boris-bot || log "bot restart returned non-zero"
+    fi
+fi
+
+# Sibs forwarder (separate repo: whatsapp-forwarding). It shares this
+# bridge, so it's watched here too. Same rules as the bot: restart if
+# not active, or if its heartbeat (touched every poll) has gone stale.
+# Skipped entirely when the unit isn't installed or is disabled.
+if systemctl --user is-enabled --quiet sibs-forwarder 2>/dev/null; then
+    # is-active prints its state AND exits non-zero when not active, so
+    # no `|| echo` fallback here (it would append a second word).
+    fwd_state=$(systemctl --user is-active sibs-forwarder 2>/dev/null)
+    fwd_state=${fwd_state:-unknown}
+    if [ "$fwd_state" != "active" ]; then
+        log "sibs-forwarder state=$fwd_state; restarting"
+        systemctl --user restart sibs-forwarder || log "sibs-forwarder restart returned non-zero"
+    elif [ -f "$FORWARDER_HEARTBEAT" ]; then
+        fwd_hb_age=$((now - $(stat -c %Y "$FORWARDER_HEARTBEAT" 2>/dev/null || echo "$now")))
+        fwd_since=$(systemctl --user show sibs-forwarder -p ActiveEnterTimestamp --value 2>/dev/null)
+        fwd_up_secs=$(( now - $(date -d "$fwd_since" +%s 2>/dev/null || echo "$now") ))
+        if [ "$fwd_hb_age" -ge "$FORWARDER_STALE_SECS" ] && [ "$fwd_up_secs" -ge "$FORWARDER_STALE_SECS" ]; then
+            log "sibs-forwarder heartbeat stale (${fwd_hb_age}s); main loop hung — restarting" >&2
+            systemctl --user restart sibs-forwarder || log "sibs-forwarder restart returned non-zero"
+        fi
     fi
 fi
 
